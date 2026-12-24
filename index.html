@@ -4,6 +4,29 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
   <title>Radio Victoria 104.1 FM</title>
+  <meta name="description" content="Escuchá Radio Victoria 104.1 FM en vivo por internet."/>
+  <meta name="theme-color" content="#0a0a0f"/>
+
+  <!-- Vista previa al compartir (WhatsApp, Facebook, etc.) -->
+  <meta property="og:type" content="website"/>
+  <meta property="og:site_name" content="Radio Victoria"/>
+  <meta property="og:title" content="Radio Victoria 104.1 FM — En vivo"/>
+  <meta property="og:description" content="Escuchá Radio Victoria 104.1 FM en vivo por internet."/>
+  <meta property="og:url" content="https://ibalborde.github.io/radio-victoria/"/>
+  <meta property="og:image" content="https://ibalborde.github.io/radio-victoria/og-image.png"/>
+  <meta property="og:image:width" content="1200"/>
+  <meta property="og:image:height" content="630"/>
+  <meta property="og:locale" content="es_AR"/>
+  <meta name="twitter:card" content="summary_large_image"/>
+
+  <!-- Íconos e instalación en el celular -->
+  <link rel="icon" type="image/png" sizes="192x192" href="icon-192.png"/>
+  <link rel="apple-touch-icon" href="apple-touch-icon.png"/>
+  <link rel="manifest" href="manifest.webmanifest"/>
+  <meta name="apple-mobile-web-app-capable" content="yes"/>
+  <meta name="mobile-web-app-capable" content="yes"/>
+  <meta name="apple-mobile-web-app-title" content="Radio Victoria"/>
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent"/>
   <link href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=Inter:wght@300;400;600&display=swap" rel="stylesheet"/>
   <style>
     *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
@@ -149,7 +172,7 @@
     </button>
     <div class="status">
       <div class="dot" id="dot"></div>
-      <span id="statusText">Cargando…</span>
+      <span id="statusText">Buscando señal…</span>
     </div>
     <div class="volume-row">
       <svg viewBox="0 0 24 24"><path d="M18.5 12c0-1.77-1.02-3.29-2.5-4.03v8.05c1.48-.73 2.5-2.25 2.5-4.02zM5 9v6h4l5 5V4L9 9H5z"/></svg>
@@ -170,55 +193,181 @@
     const statusTxt = document.getElementById('statusText');
     const vol       = document.getElementById('vol');
 
-    let playing = false;
-    let streamUrl = null;
-
     const STREAM_JSON = 'https://raw.githubusercontent.com/ibalborde/radio-victoria/main/stream.json';
+    const RECHECK_MS  = 90 * 1000;   // cada cuánto se revisa si la radio está al aire (con la radio en pausa)
+    const STALL_MS    = 15 * 1000;   // si se traba más de esto, se reconecta
 
-    async function loadStreamUrl() {
-      try {
-        const res  = await fetch(STREAM_JSON + '?t=' + Date.now());
-        const data = await res.json();
-        streamUrl  = data.url;
-        statusTxt.textContent = 'Listo — presioná play';
-        dot.classList.add('live');
-      } catch (e) {
-        statusTxt.textContent = 'Sin señal';
-      }
+    let wantPlay       = false;      // el oyente quiere escuchar
+    let playing        = false;
+    let retries        = 0;
+    let retryTimer     = null;
+    let stallTimer     = null;
+    let checkingSignal = false;
+
+    // ---------- Estado en pantalla ----------
+    function setStatus(text, live) {
+      statusTxt.textContent = text;
+      dot.classList.toggle('live', !!live);
     }
-
-    loadStreamUrl();
-
-    btn.addEventListener('click', () => {
-      if (!playing) {
-        if (!streamUrl) { statusTxt.textContent = 'Sin señal'; return; }
-        player.src = streamUrl;
-        player.load();
-        player.play().catch(() => { statusTxt.textContent = 'Error al conectar'; });
-      } else {
-        player.pause();
-        setPlaying(false);
-      }
-    });
-
-    player.addEventListener('playing', () => setPlaying(true));
-    player.addEventListener('pause',   () => setPlaying(false));
-    player.addEventListener('error',   () => {
-      statusTxt.textContent = 'Sin señal';
-      dot.classList.remove('live');
-      setPlaying(false);
-    });
-    player.addEventListener('waiting', () => { statusTxt.textContent = 'Conectando…'; });
-    vol.addEventListener('input', () => { player.volume = vol.value; });
 
     function setPlaying(state) {
       playing = state;
       iconPlay.style.display  = state ? 'none' : '';
       iconPause.style.display = state ? ''     : 'none';
+      btn.setAttribute('aria-label', state ? 'Pausar' : 'Reproducir');
       viz.classList.toggle('playing', state);
-      dot.classList.toggle('live', state);
-      statusTxt.textContent = state ? 'En vivo' : 'Pausado';
+      if ('mediaSession' in navigator) {
+        navigator.mediaSession.playbackState = state ? 'playing' : (wantPlay ? 'none' : 'paused');
+      }
     }
+
+    // ---------- Dirección del stream ----------
+    // Se lee cada vez, porque la dirección del túnel cambia cuando se reinicia la compu de la radio.
+    async function getStreamUrl() {
+      const res  = await fetch(STREAM_JSON + '?t=' + Date.now(), { cache: 'no-store' });
+      const data = await res.json();
+      if (!data.url) throw new Error('stream.json sin url');
+      return data.url;
+    }
+
+    // Prueba si el stream responde. Devuelve true (al aire), false (no responde) o null (no se sabe:
+    // algunos celulares, como el iPhone, no cargan audio hasta que el oyente toca play).
+    function probeStream(url) {
+      return new Promise(resolve => {
+        const a = new Audio();
+        a.muted = true;
+        a.preload = 'auto';
+        let done = false;
+        const finish = result => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          a.removeAttribute('src');
+          a.load();
+          resolve(result);
+        };
+        const timer = setTimeout(() => finish(null), 12000);
+        a.addEventListener('loadeddata', () => finish(true));
+        a.addEventListener('canplay',    () => finish(true));
+        a.addEventListener('error',      () => finish(false));
+        a.src = url;
+        a.load();
+      });
+    }
+
+    async function checkSignal() {
+      if (wantPlay || checkingSignal) return;
+      checkingSignal = true;
+      try {
+        const url = await getStreamUrl();
+        const ok  = await probeStream(url);
+        if (wantPlay) return;            // el oyente tocó play mientras se revisaba
+        if (ok === true)       setStatus('Al aire — presioná play', true);
+        else if (ok === false) setStatus('Fuera del aire', false);
+        else                   setStatus('Listo — presioná play', false);
+      } catch (e) {
+        if (!wantPlay) setStatus('Sin conexión', false);
+      } finally {
+        checkingSignal = false;
+      }
+    }
+
+    // ---------- Reproducción y reconexión ----------
+    async function startPlayback() {
+      clearTimeout(retryTimer);
+      setStatus(retries ? 'Reconectando…' : 'Conectando…', false);
+      try {
+        const url = await getStreamUrl();
+        if (!wantPlay) return;
+        player.src = url;
+        player.load();
+        await player.play();
+      } catch (e) {
+        if (e && e.name === 'NotAllowedError') {
+          // El navegador no deja reproducir sin que el oyente toque play.
+          wantPlay = false;
+          setPlaying(false);
+          setStatus('Tocá play para escuchar', false);
+          return;
+        }
+        scheduleReconnect();
+      }
+    }
+
+    function scheduleReconnect() {
+      if (!wantPlay) return;
+      clearTimeout(retryTimer);
+      clearTimeout(stallTimer);
+      setPlaying(false);
+      retries++;
+      const delay = Math.min(2000 * retries, 15000);
+      setStatus(retries > 3 ? 'Sin señal — reintentando…' : 'Reconectando…', false);
+      retryTimer = setTimeout(startPlayback, delay);
+    }
+
+    function stopPlayback() {
+      wantPlay = false;
+      retries  = 0;
+      clearTimeout(retryTimer);
+      clearTimeout(stallTimer);
+      player.pause();
+      // Se corta la descarga: al volver a tocar play se escucha en vivo, no desde donde quedó.
+      player.removeAttribute('src');
+      player.load();
+      setPlaying(false);
+      setStatus('Pausado', false);
+    }
+
+    function play() {
+      if (wantPlay) return;
+      wantPlay = true;
+      retries  = 0;
+      startPlayback();
+    }
+
+    btn.addEventListener('click', () => (wantPlay ? stopPlayback() : play()));
+
+    player.addEventListener('playing', () => {
+      clearTimeout(stallTimer);
+      retries = 0;
+      setPlaying(true);
+      setStatus('En vivo', true);
+    });
+    player.addEventListener('waiting', () => {
+      if (!wantPlay) return;
+      setStatus('Conectando…', false);
+      clearTimeout(stallTimer);
+      stallTimer = setTimeout(scheduleReconnect, STALL_MS);
+    });
+    player.addEventListener('error', () => { if (wantPlay) scheduleReconnect(); });
+    player.addEventListener('ended', () => { if (wantPlay) scheduleReconnect(); });
+    player.addEventListener('pause', () => {
+      // Pausa desde afuera de la página (auriculares, pantalla bloqueada, etc.)
+      if (wantPlay && player.src && !player.ended && player.error == null) stopPlayback();
+    });
+
+    vol.addEventListener('input', () => { player.volume = vol.value; });
+
+    // ---------- Controles en la pantalla bloqueada del celular ----------
+    if ('mediaSession' in navigator) {
+      navigator.mediaSession.metadata = new MediaMetadata({
+        title:  'Radio Victoria',
+        artist: '104.1 FM — En vivo',
+        artwork: [
+          { src: 'icon-192.png', sizes: '192x192', type: 'image/png' },
+          { src: 'icon-512.png', sizes: '512x512', type: 'image/png' }
+        ]
+      });
+      navigator.mediaSession.setActionHandler('play',  play);
+      navigator.mediaSession.setActionHandler('pause', stopPlayback);
+      try { navigator.mediaSession.setActionHandler('stop', stopPlayback); } catch (e) {}
+    }
+
+    // ---------- Arranque ----------
+    setStatus('Buscando señal…', false);
+    checkSignal();
+    setInterval(() => { if (!document.hidden) checkSignal(); }, RECHECK_MS);
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) checkSignal(); });
   </script>
 </body>
 </html>
